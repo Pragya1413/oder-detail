@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Realtime Orders</title>
+<style>
+  body { font-family: -apple-system, Arial, sans-serif; max-width: 800px; margin: 40px auto; background: #f7f7f8; }
+  h1 { font-size: 20px; }
+  #status { font-size: 13px; margin-bottom: 16px; }
+  #status.connected { color: #1a7f37; }
+  #status.disconnected { color: #cf222e; }
+  table { width: 100%; border-collapse: collapse; background: white; box-shadow: 0 1px 3px rgba(0,0,0,.1); }
+  th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid #eee; font-size: 14px; }
+  th { background: #fafafa; }
+  tr.flash { animation: flash 1.2s ease-out; }
+  @keyframes flash { from { background: #fff3b0; } to { background: transparent; } }
+  .pending { color: #9a6700; }
+  .shipped { color: #0969da; }
+  .delivered { color: #1a7f37; }
+  #log { margin-top: 20px; font-family: monospace; font-size: 12px; color: #555; max-height: 160px; overflow-y: auto; background: white; padding: 10px; border-radius: 4px; }
+  #controls { display: flex; gap: 8px; margin-bottom: 16px; flex-wrap: wrap; }
+  #controls input, #controls select, #controls button { font-size: 13px; padding: 6px 8px; border: 1px solid #d0d7de; border-radius: 4px; }
+  #controls button { background: #1a7f37; color: white; border: none; cursor: pointer; }
+  #controls button:hover { background: #166a2e; }
+  .del-btn { background: none; border: none; color: #cf222e; cursor: pointer; font-size: 12px; }
+</style>
+</head>
+<body>
+  <h1>Orders — live</h1>
+  <div id="status" class="disconnected">connecting...</div>
+
+  <div id="controls">
+    <input id="customer" placeholder="Customer name" />
+    <input id="product" placeholder="Product name" />
+    <select id="newStatus">
+      <option value="pending">pending</option>
+      <option value="shipped">shipped</option>
+      <option value="delivered">delivered</option>
+    </select>
+    <button onclick="createOrder()">Add order</button>
+  </div>
+
+  <table>
+    <thead>
+      <tr><th>ID</th><th>Customer</th><th>Product</th><th>Status</th><th>Updated</th><th></th></tr>
+    </thead>
+    <tbody id="rows"></tbody>
+  </table>
+  <div id="log"></div>
+
+<script>
+  const WS_URL = "ws://localhost:8000/ws/orders";
+  const rowsEl = document.getElementById("rows");
+  const statusEl = document.getElementById("status");
+  const logEl = document.getElementById("log");
+  const orders = new Map();
+
+  function log(msg) {
+    const line = document.createElement("div");
+    line.textContent = `[${new Date().toLocaleTimeString()}] ${msg}`;
+    logEl.prepend(line);
+  }
+
+  function render(flashId) {
+    const sorted = [...orders.values()].sort((a, b) => a.id - b.id);
+    rowsEl.innerHTML = "";
+    for (const o of sorted) {
+      const tr = document.createElement("tr");
+      if (o.id === flashId) tr.className = "flash";
+      tr.innerHTML = `
+        <td>${o.id}</td>
+        <td>${o.customer_name}</td>
+        <td>${o.product_name}</td>
+        <td>
+          <select onchange="updateStatus(${o.id}, this.value)" class="${o.status}">
+            ${["pending", "shipped", "delivered"].map(s =>
+              `<option value="${s}" ${s === o.status ? "selected" : ""}>${s}</option>`
+            ).join("")}
+          </select>
+        </td>
+        <td>${new Date(o.updated_at).toLocaleString()}</td>
+        <td><button class="del-btn" onclick="removeOrder(${o.id})">delete</button></td>`;
+      rowsEl.appendChild(tr);
+    }
+  }
+
+  // These are plain REST calls. Nothing here reaches into the WebSocket
+  // or updates `orders` locally — the row you see change came back to us
+  // through the NOTIFY -> broadcast pipeline, not from this response.
+  const API_BASE = "http://localhost:8000";
+
+  async function createOrder() {
+    const customer_name = document.getElementById("customer").value.trim();
+    const product_name = document.getElementById("product").value.trim();
+    const status = document.getElementById("newStatus").value;
+    if (!customer_name || !product_name) return;
+
+    await fetch(`${API_BASE}/orders`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ customer_name, product_name, status }),
+    });
+    document.getElementById("customer").value = "";
+    document.getElementById("product").value = "";
+  }
+
+  async function updateStatus(id, status) {
+    await fetch(`${API_BASE}/orders/${id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ status }),
+    });
+  }
+
+  async function removeOrder(id) {
+    await fetch(`${API_BASE}/orders/${id}`, { method: "DELETE" });
+  }
+
+  function connect() {
+    const ws = new WebSocket(WS_URL);
+
+    ws.onopen = () => {
+      statusEl.textContent = "connected — waiting for changes";
+      statusEl.className = "connected";
+      log("WebSocket connected");
+    };
+
+    ws.onmessage = (event) => {
+      const msg = JSON.parse(event.data);
+
+      if (msg.operation === "SNAPSHOT") {
+        msg.data.forEach(o => orders.set(o.id, o));
+        render();
+        log(`Loaded initial snapshot (${msg.data.length} orders)`);
+        return;
+      }
+
+      if (msg.operation === "DELETE") {
+        orders.delete(msg.data.id);
+        log(`DELETE order #${msg.data.id}`);
+      } else {
+        orders.set(msg.data.id, msg.data);
+        log(`${msg.operation} order #${msg.data.id} -> ${msg.data.status}`);
+      }
+      render(msg.data.id);
+    };
+
+    ws.onclose = () => {
+      statusEl.textContent = "disconnected — retrying in 2s";
+      statusEl.className = "disconnected";
+      setTimeout(connect, 2000);
+    };
+
+    ws.onerror = () => ws.close();
+  }
+
+  connect();
+</script>
+</body>
+</html>
